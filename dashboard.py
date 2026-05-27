@@ -351,6 +351,18 @@ elif page == "Dataset Overview":
     balance_df = check_covariate_balance(data, confounders)
     st.dataframe(balance_df, use_container_width=True)
 
+    # Love plot
+    st.subheader("Love Plot — Standardized Mean Differences")
+    fig, ax = plt.subplots(figsize=(8, 4))
+    colors = ["#2ca02c" if abs(v) < 0.1 else "#d62728" for v in balance_df["Std Mean Diff"]]
+    ax.barh(balance_df["Variable"], balance_df["Std Mean Diff"], color=colors)
+    ax.axvline(0.1, color="gray", linestyle="--", linewidth=1)
+    ax.axvline(-0.1, color="gray", linestyle="--", linewidth=1)
+    ax.axvline(0, color="black", linewidth=0.8)
+    ax.set_xlabel("Standardized Mean Difference")
+    ax.set_title("Covariate Balance (green = |SMD| < 0.1)")
+    st.pyplot(fig)
+
     st.subheader("Confounder Distributions by Treatment Group")
     cols = st.columns(2)
     for i, confounder in enumerate(confounders):
@@ -384,6 +396,22 @@ elif page == "Model Diagnostics":
                     ax.set_title(f"Feature Importance — {label}")
                     st.pyplot(fig)
 
+        st.subheader("Propensity Score Distribution (Common Support)")
+        ps, _ = _fit_propensity(data, confounders)
+        fig, ax = plt.subplots(figsize=(8, 4))
+        treated_ps = ps[data["treatment"].values == 1]
+        control_ps = ps[data["treatment"].values == 0]
+        ax.hist(treated_ps, bins=40, alpha=0.6, label="Treated", color="#DD8452", density=True)
+        ax.hist(control_ps, bins=40, alpha=0.6, label="Control", color="#4C72B0", density=True)
+        ax.set_xlabel("Propensity Score")
+        ax.set_title("Propensity Score Overlap (Common Support)")
+        ax.legend()
+        st.pyplot(fig)
+
+        overlap_min = max(treated_ps.min(), control_ps.min())
+        overlap_max = min(treated_ps.max(), control_ps.max())
+        n_offsupp = ((ps < overlap_min) | (ps > overlap_max)).sum()
+        st.info(f"Common support region: [{overlap_min:.3f}, {overlap_max:.3f}]. Units outside: {n_offsupp} ({100*n_offsupp/len(data):.1f}%)")
     else:
         st.warning("Models not fitted yet.")
 
