@@ -213,7 +213,7 @@ def evalue(ate, se):
 
 page = st.sidebar.radio(
     "Navigate",
-    ["Input & Results", "Dataset Overview", "Model Diagnostics"],
+    ["Input & Results", "Dataset Overview", "Model Diagnostics", "Treatment Effect Analysis"],
 )
 n_treated = int((data["treatment"] == 1).sum())
 n_control = int((data["treatment"] == 0).sum())
@@ -414,4 +414,78 @@ elif page == "Model Diagnostics":
         st.info(f"Common support region: [{overlap_min:.3f}, {overlap_max:.3f}]. Units outside: {n_offsupp} ({100*n_offsupp/len(data):.1f}%)")
     else:
         st.warning("Models not fitted yet.")
+
+#  Page: Treatment Effect Analysis 
+
+elif page == "Treatment Effect Analysis":
+    st.title("Treatment Effect Analysis")
+
+    if not st.session_state.models_fitted:
+        st.warning("Models not fitted yet.")
+        st.stop()
+
+    # ITE for every unit using T-learner (separate outcome models)
+    scaler = st.session_state.scaler
+    X_all = scaler.transform(data[confounders])
+    ite_all = st.session_state.treated_model.predict(X_all) - st.session_state.control_model.predict(X_all)
+
+    data_plot = data.copy()
+    data_plot["ITE"] = ite_all
+
+    st.subheader("ITE Distribution (T-Learner)")
+    fig, ax = plt.subplots(figsize=(8, 4))
+    sns.histplot(ite_all, bins=50, kde=True, ax=ax, color="#5A9BD5")
+    ax.axvline(ite_all.mean(), color="red", linestyle="--", label=f"Mean ITE = {ite_all.mean():.3f}")
+    ax.set_xlabel("Individual Treatment Effect")
+    ax.set_title("Distribution of Estimated ITEs")
+    ax.legend()
+    st.pyplot(fig)
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Mean ITE (CATE)", f"{ite_all.mean():.3f}")
+    col2.metric("Std Dev ITE", f"{ite_all.std():.3f}")
+    col3.metric("% Positive ITE", f"{(ite_all > 0).mean() * 100:.1f}%")
+
+    st.subheader("Heterogeneous Treatment Effects by Subgroup")
+
+    subgroup_var = st.selectbox("Subgroup variable", confounders)
+    n_bins = st.slider("Number of bins", 2, 6, 4)
+
+    data_plot["subgroup"] = pd.qcut(data_plot[subgroup_var], q=n_bins, duplicates="drop")
+    cate_by_group = data_plot.groupby("subgroup", observed=True)["ITE"].agg(["mean", "std", "count"]).reset_index()
+    cate_by_group.columns = ["Subgroup", "CATE", "Std", "N"]
+    cate_by_group["SE"] = cate_by_group["Std"] / np.sqrt(cate_by_group["N"])
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.bar(range(len(cate_by_group)), cate_by_group["CATE"],
+           yerr=1.96 * cate_by_group["SE"], capsize=5,
+           color="#5A9BD5", alpha=0.8, ecolor="black")
+    ax.set_xticks(range(len(cate_by_group)))
+    ax.set_xticklabels([str(s) for s in cate_by_group["Subgroup"]], rotation=30, ha="right")
+    ax.set_ylabel("CATE")
+    ax.set_title(f"CATE by {subgroup_var} quartile (±1.96 SE)")
+    ax.axhline(ite_all.mean(), color="red", linestyle="--", linewidth=1, label="Overall mean ITE")
+    ax.legend()
+    st.pyplot(fig)
+
+    st.dataframe(cate_by_group.round(4), use_container_width=True)
+
+    st.subheader("ITE vs Confounder Scatter")
+    scatter_var = st.selectbox("X-axis variable", confounders, key="scatter_var")
+    fig, ax = plt.subplots(figsize=(8, 4))
+    sc = ax.scatter(data_plot[scatter_var], data_plot["ITE"], c=data_plot["treatment"],
+                    cmap="coolwarm", alpha=0.4, s=15)
+    plt.colorbar(sc, ax=ax, label="Treatment")
+    ax.set_xlabel(scatter_var)
+    ax.set_ylabel("ITE")
+    ax.set_title(f"ITE vs {scatter_var}")
+    # Lowess trend
+    try:
+        from statsmodels.nonparametric.smoothers_lowess import lowess
+        trend = lowess(data_plot["ITE"], data_plot[scatter_var], frac=0.3)
+        ax.plot(trend[:, 0], trend[:, 1], color="black", linewidth=2, label="LOWESS trend")
+        ax.legend()
+    except ImportError:
+        pass
+    st.pyplot(fig)
 
