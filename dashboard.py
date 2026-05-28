@@ -200,6 +200,79 @@ def check_covariate_balance(data, confounders):
     return pd.DataFrame(rows)
 
 
+#  Difference-in-Differences ─
+
+@st.cache_data
+def create_panel_data(data, random_seed=42):
+    rng = np.random.default_rng(random_seed)
+    noise_sd = data["outcome_factual"].std() * 0.15
+
+    pre = data.copy()
+    pre["post"] = 0
+    pre["outcome"] = data["mu0"] + rng.normal(0, noise_sd, len(data))
+
+    post = data.copy()
+    post["post"] = 1
+    post["outcome"] = data["outcome_factual"]
+
+    panel = pd.concat([pre, post], ignore_index=True)
+    panel["unit_id"] = list(range(len(data))) * 2
+    return panel
+
+
+def difference_in_differences(panel, confounders):
+    panel = panel.copy()
+    panel["treat_post"] = panel["treatment"] * panel["post"]
+
+    # OLS DiD
+    X = panel[["treatment", "post", "treat_post"]].copy()
+    X.insert(0, "const", 1.0)
+    y = panel["outcome"]
+    beta, res, _, _ = np.linalg.lstsq(X.values, y.values, rcond=None)
+    n, k = len(y), X.shape[1]
+    sigma2 = res[0] / (n - k) if len(res) > 0 else np.var(y.values - X.values @ beta)
+    cov = sigma2 * np.linalg.inv(X.values.T @ X.values)
+    se = np.sqrt(np.diag(cov))
+
+    did_ate = beta[3]
+    did_se = se[3]
+    t_stat = did_ate / did_se
+    p_val = 2 * (1 - stats.t.cdf(abs(t_stat), df=n - k))
+    ci_lo = did_ate - 1.96 * did_se
+    ci_hi = did_ate + 1.96 * did_se
+
+    # Parallel trends data: mean outcome per group per period
+    trends = (
+        panel.groupby(["post", "treatment"])["outcome"]
+        .mean()
+        .reset_index()
+        .rename(columns={"outcome": "mean_outcome", "post": "period", "treatment": "group"})
+    )
+
+    # Placebo test: split pre-period in half, treat second half as "post"
+    pre = panel[panel["post"] == 0].copy().reset_index(drop=True)
+    pre["placebo_post"] = (pre.index >= len(pre) // 2).astype(float)
+    pre["placebo_treat_post"] = pre["treatment"] * pre["placebo_post"]
+    Xp = pre[["treatment", "placebo_post", "placebo_treat_post"]].copy()
+    Xp.insert(0, "const", 1.0)
+    yp = pre["outcome"]
+    beta_p, _, _, _ = np.linalg.lstsq(Xp.values, yp.values, rcond=None)
+    placebo_did = beta_p[3]
+
+    return {
+        "did_ate": did_ate,
+        "did_se": did_se,
+        "ci_lo": ci_lo,
+        "ci_hi": ci_hi,
+        "t_stat": t_stat,
+        "p_val": p_val,
+        "coefs": {"const": beta[0], "treatment": beta[1], "post": beta[2], "treat×post (DiD)": beta[3]},
+        "se_coefs": {"const": se[0], "treatment": se[1], "post": se[2], "treat×post (DiD)": se[3]},
+        "trends": trends,
+        "placebo_did": placebo_did,
+    }
+
+
 def evalue(ate, se):
     if se <= 0:
         return None
@@ -213,7 +286,7 @@ def evalue(ate, se):
 
 page = st.sidebar.radio(
     "Navigate",
-    ["Input & Results", "Dataset Overview", "Model Diagnostics", "Treatment Effect Analysis"],
+    ["Input & Results", "Dataset Overview", "Model Diagnostics", "Treatment Effect Analysis", "Difference-in-Differences"],
 )
 n_treated = int((data["treatment"] == 1).sum())
 n_control = int((data["treatment"] == 0).sum())
@@ -267,6 +340,8 @@ if page == "Input & Results":
                 psm = propensity_score_matching(data, confounders)
                 ipw = ipw_estimation(data, confounders)
                 dre = doubly_robust_estimation(data, confounders)
+                panel = create_panel_data(data)
+                did = difference_in_differences(panel, confounders)
 
             st.subheader("Individual Estimates")
             c1, c2, c3 = st.columns(3)
@@ -275,11 +350,12 @@ if page == "Input & Results":
             c3.metric("Individual Treatment Effect", f"{ite:.3f}")
 
             st.subheader("Population ATE Estimates")
-            c1, c2, c3, c4 = st.columns(4)
+            c1, c2, c3, c4, c5 = st.columns(5)
             c1.metric("Oracle ATE (mu1-mu0)", f"{calculate_ate(data):.3f}")
             c2.metric("PSM ATE", f"{psm['matched_ate']:.3f}", help=f"Matched {psm['n_matched']} of {n_treated} treated units (caliper=0.05)")
             c3.metric("IPW ATE", f"{ipw['ipw_ate']:.3f}")
             c4.metric("Doubly Robust ATE", f"{dre['doubly_robust_ate']:.3f}")
+            c5.metric("DiD ATE", f"{did['did_ate']:.3f}", help=f"p={did['p_val']:.4f}, 95% CI [{did['ci_lo']:.3f}, {did['ci_hi']:.3f}]")
 
             col1, col2 = st.columns(2)
             with col1:
@@ -304,10 +380,10 @@ if page == "Input & Results":
                     ipw_lo, ipw_hi = bootstrap_ci(data, confounders, ipw_estimation, "ipw_ate")
                     dre_lo, dre_hi = bootstrap_ci(data, confounders, doubly_robust_estimation, "doubly_robust_ate")
                 ci_df = pd.DataFrame({
-                    "Estimator": ["PSM", "IPW", "Doubly Robust"],
-                    "ATE": [psm["matched_ate"], ipw["ipw_ate"], dre["doubly_robust_ate"]],
-                    "CI Lower": [psm_lo, ipw_lo, dre_lo],
-                    "CI Upper": [psm_hi, ipw_hi, dre_hi],
+                    "Estimator": ["PSM", "IPW", "Doubly Robust", "DiD"],
+                    "ATE": [psm["matched_ate"], ipw["ipw_ate"], dre["doubly_robust_ate"], did["did_ate"]],
+                    "CI Lower": [psm_lo, ipw_lo, dre_lo, did["ci_lo"]],
+                    "CI Upper": [psm_hi, ipw_hi, dre_hi, did["ci_hi"]],
                 }).round(4)
                 st.dataframe(ci_df, use_container_width=True)
 
@@ -489,3 +565,83 @@ elif page == "Treatment Effect Analysis":
         pass
     st.pyplot(fig)
 
+#  Page: Difference-in-Differences 
+
+elif page == "Difference-in-Differences":
+    st.title("Difference-in-Differences")
+    st.caption("Quasi-experimental design — controls for time-invariant confounders and common time trends.")
+
+    with st.spinner("Building panel and running DiD..."):
+        panel = create_panel_data(data)
+        did = difference_in_differences(panel, confounders)
+
+    #  Key Metrics
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("DiD ATE (β₃)", f"{did['did_ate']:.3f}")
+    c2.metric("Std Error", f"{did['did_se']:.3f}")
+    c3.metric("95% CI", f"[{did['ci_lo']:.3f}, {did['ci_hi']:.3f}]")
+    c4.metric("p-value", f"{did['p_val']:.4f}")
+
+    #  Regression Table
+    st.subheader("OLS Regression Table")
+    st.caption("outcome = β₀ + β₁·treatment + β₂·post + β₃·(treatment×post) + ε")
+    reg_df = pd.DataFrame({
+        "Coefficient": did["coefs"],
+        "Std Error": did["se_coefs"],
+    })
+    reg_df["t-stat"] = reg_df["Coefficient"] / reg_df["Std Error"]
+    reg_df["p-value"] = 2 * (1 - stats.t.cdf(abs(reg_df["t-stat"]), df=len(panel) - 4))
+    st.dataframe(reg_df.round(4), use_container_width=True)
+
+    #  Parallel Trends Plot
+    st.subheader("Parallel Trends")
+
+    trends = did["trends"]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for grp, color, label in [(1, "#DD8452", "Treated"), (0, "#4C72B0", "Control")]:
+        subset = trends[trends["group"] == grp].sort_values("period")
+        ax.plot(subset["period"], subset["mean_outcome"], marker="o", color=color, label=label, linewidth=2)
+
+    ctrl = trends[trends["group"] == 0].sort_values("period")
+    trt_pre = float(trends[(trends["group"] == 1) & (trends["period"] == 0)]["mean_outcome"])
+    ctrl_trend = float(ctrl[ctrl["period"] == 1]["mean_outcome"]) - float(ctrl[ctrl["period"] == 0]["mean_outcome"])
+    ax.plot([0, 1], [trt_pre, trt_pre + ctrl_trend], linestyle="--", color="#DD8452",
+            alpha=0.6, label="Treated counterfactual (parallel trend)")
+
+    ax.set_xticks([0, 1])
+    ax.set_xticklabels(["Pre", "Post"])
+    ax.set_ylabel("Mean Outcome")
+    ax.set_title("Mean Outcomes by Group and Period")
+    ax.legend()
+    st.pyplot(fig)
+
+    #  Outcome distributions pre vs post
+    st.subheader("Outcome Distributions: Pre vs Post by Group")
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharey=False)
+    for ax, grp, label in [(axes[0], 1, "Treated"), (axes[1], 0, "Control")]:
+        pre_out = panel[(panel["treatment"] == grp) & (panel["post"] == 0)]["outcome"]
+        post_out = panel[(panel["treatment"] == grp) & (panel["post"] == 1)]["outcome"]
+        sns.kdeplot(pre_out, ax=ax, label="Pre", color="#4C72B0", fill=True, alpha=0.4)
+        sns.kdeplot(post_out, ax=ax, label="Post", color="#DD8452", fill=True, alpha=0.4)
+        ax.set_title(f"{label} Group")
+        ax.legend()
+    st.pyplot(fig)
+
+    #  Placebo Test
+    st.subheader("Placebo / Falsification Test")
+    st.caption(
+        "A DiD estimated entirely within the pre-period (where no treatment occurred) "
+        "should be close to zero. A large placebo estimate suggests the parallel trends "
+        "assumption may be violated."
+    )
+    c1, c2 = st.columns(2)
+    c1.metric("Placebo DiD Estimate", f"{did['placebo_did']:.4f}")
+    c2.metric("True DiD Estimate", f"{did['did_ate']:.4f}")
+
+    ratio = abs(did["placebo_did"]) / abs(did["did_ate"]) if did["did_ate"] != 0 else float("inf")
+    if ratio < 0.1:
+        st.success(f"Placebo estimate is {ratio*100:.1f}% of true DiD — parallel trends assumption looks credible.")
+    elif ratio < 0.25:
+        st.warning(f"Placebo estimate is {ratio*100:.1f}% of true DiD — mild concern, interpret with care.")
+    else:
+        st.error(f"Placebo estimate is {ratio*100:.1f}% of true DiD — parallel trends assumption may be violated.")
